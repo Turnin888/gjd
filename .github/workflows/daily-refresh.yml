@@ -1,0 +1,58 @@
+name: 每日自动刷新国家队ETF报表
+
+on:
+  schedule:
+    # 北京时间早上更新: 08:30 和 09:30 各跑一次 (cron 为 UTC, 北京=UTC+8)
+    # 数据未推进时 refresh.py 会沿用旧时间戳使输出字节不变, 工作流跳过提交
+    - cron: "30 0 * * *"
+    - cron: "30 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 安装依赖
+        run: pip install akshare pandas requests
+
+      - name: 运行刷新脚本
+        run: |
+          python refresh.py || (echo "::warning::首次刷新失败, 60s后重试"; sleep 60; python refresh.py)
+
+      - name: 更新 index.html 并提交
+        run: |
+          cp "国家队ETF每日净买入卖出报表.html" index.html
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html _etf_shares_cache.json
+          [ -f _kline_cache.json ] && git add _kline_cache.json
+          [ -f etf-flow.html ] && git add etf-flow.html
+          [ -f _idx_hist.json ] && git add _idx_hist.json
+          if git diff --cached --quiet; then
+            echo "报表无变化, 跳过提交"
+          else
+            git commit -m "chore: 每日自动刷新国家队ETF净买卖报表 ($(TZ=Asia/Shanghai date '+%F %T') 北京时间)"
+            for i in 1 2 3 4; do
+              if git pull --rebase --autostash -X ours origin main >/dev/null 2>&1 && git push; then
+                echo "已推送(第 $i 次尝试)"
+                break
+              fi
+              echo "::warning::第 $i 次推送失败, 20s 后重试"
+              git rebase --abort >/dev/null 2>&1 || true
+              sleep 20
+            done
+            git status --short | head -20
+          fi
